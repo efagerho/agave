@@ -39,7 +39,6 @@ struct TestContext {
     rank_map: Arc<BLSPubkeyToRankMap>,
     ranks: Vec<Rank>,
     my_pubkey: Pubkey,
-    my_stake: Stake,
     pool: VotePool,
     votes: HashMap<VotePayloadToSign, Batch>,
 }
@@ -70,7 +69,6 @@ impl TestContext {
             Pubkey::new_unique()
         };
         let my_rank = rank_map.get_ranked_entry_for_node(&my_pubkey);
-        let my_stake = my_rank.map_or(Stake(0), |(_, entry)| Stake::from(entry.stake));
         let ranks = (0..rank_map.len() as u16)
             .filter(|rank| my_rank.is_none_or(|(my_rank, _)| my_rank != *rank))
             .map(Rank)
@@ -96,7 +94,6 @@ impl TestContext {
             rank_map,
             ranks,
             my_pubkey,
-            my_stake,
             pool: VotePool::default(),
             votes: HashMap::new(),
         }
@@ -140,7 +137,6 @@ impl TestContext {
                 &self.leader_schedule,
                 &self.rank_map,
                 &mut self.votes,
-                self.my_stake,
                 payload,
             )
             .unwrap();
@@ -154,40 +150,34 @@ impl TestContext {
                 .notar
                 .iter()
                 .filter(|(_, entry)| !entry.batch.is_empty())
-                .map(|(block_id, entry)| (entry.observed_stake(), *block_id))
+                .map(|(block_id, entry)| (entry.observed_stake, *block_id))
                 .collect::<BTreeSet<_>>();
             assert_eq!(slot.notar_stake_state.pending_entries, expected_pending);
-            for &(stake, block_id) in &slot.notar_stake_state.safe_to_notar_candidates {
-                let entry = &slot.notar[&block_id];
-                assert_eq!(stake, entry.observed_stake());
-                assert!(!safe_to_notar_is_combined_threshold_met(
-                    entry.verified_stake,
-                    slot.skip.verified_stake,
-                    slot.total_stake,
-                ));
-                assert_eq!(
-                    slot.notar_stake_state
-                        .pending_entries
-                        .contains(&(stake, block_id)),
-                    !entry.batch.is_empty()
-                );
-            }
-            for (block_id, entry) in &slot.notar {
-                // Bans may remove candidates whose observed stake drops to zero.
-                if entry.observed_stake().0 != 0
-                    && !safe_to_notar_is_combined_threshold_met(
+            let expected_max = slot
+                .notar
+                .values()
+                .map(|entry| entry.verified_stake)
+                .max()
+                .unwrap_or_default();
+            assert_eq!(slot.notar_stake_state.max_verified_stake, expected_max);
+            let expected_candidate = slot
+                .notar
+                .values()
+                .filter(|entry| {
+                    !safe_to_notar_is_combined_threshold_met(
                         entry.verified_stake,
                         slot.skip.verified_stake,
                         slot.total_stake,
                     )
-                {
-                    assert!(
-                        slot.notar_stake_state
-                            .safe_to_notar_candidates
-                            .contains(&(entry.observed_stake(), *block_id))
-                    );
-                }
-            }
+                })
+                .map(|entry| entry.observed_stake)
+                .filter(|stake| stake.0 > 0)
+                .max();
+            assert_eq!(
+                slot.highest_safe_to_notar_candidate_stake()
+                    .filter(|stake| stake.0 > 0),
+                expected_candidate,
+            );
         }
     }
 
@@ -232,8 +222,9 @@ impl TestContext {
             pool_sender,
             metrics_sender,
         );
-        let stats = verify_and_send_votes(
+        let (stats, banned) = verify_and_send_votes(
             &mut self.votes,
+            &mut self.pool,
             &self.bank,
             &self.my_pubkey,
             &self.leader_schedule,
@@ -241,7 +232,7 @@ impl TestContext {
             &channels,
         )
         .unwrap();
-        self.pool.update_verified(&ban_sender, &mut self.votes);
+        self.pool.ban_pubkeys(&ban_sender, banned);
         assert!(self.votes.is_empty());
         self.assert_notar_indexes();
         self.assert_pending_vote_index();
@@ -281,38 +272,28 @@ fn insert_notar_for_lookup(
     let key = VotePayloadToSign::new_from_vote(vote, payload.vote_message.shred_version);
     let mut entry = VoteEntry::new(key, slot.my_stake, slot.total_stake, slot.max_validators);
     entry.verified_stake = verified;
+    entry.observed_stake = verified.add(pending);
     if pending.0 != 0 {
         let mut payload = payload.clone();
         payload.vote_message.vote = vote;
         payload.stake = NonZeroStake::new(pending.0).unwrap();
         entry.batch.push(payload);
-        entry.batch_stake = pending;
     }
-    let observed = entry.observed_stake();
+    let observed = entry.observed_stake;
     slot.notar_stake_state
         .total_notar_stake_verified
         .increment(verified);
     slot.notar_stake_state
         .total_notar_stake_observed
         .increment(observed);
-    slot.notar_stake_state
-        .stakes_verified
-        .insert((verified, block.block_id));
+    slot.notar_stake_state.max_verified_stake =
+        slot.notar_stake_state.max_verified_stake.max(verified);
     slot.notar_stake_state
         .stakes_observed
         .insert((observed, block.block_id));
     if !entry.batch.is_empty() {
         slot.notar_stake_state
             .pending_entries
-            .insert((observed, block.block_id));
-    }
-    if !safe_to_notar_is_combined_threshold_met(
-        verified,
-        slot.skip.verified_stake,
-        slot.total_stake,
-    ) {
-        slot.notar_stake_state
-            .safe_to_notar_candidates
             .insert((observed, block.block_id));
     }
     slot.notar.insert(block.block_id, entry);
@@ -332,7 +313,7 @@ fn test_combined_lookup_multiple_candidates_and_tied_stakes() {
         NonZeroStake::new(100).unwrap(),
         10,
     );
-    let completed = insert_notar_for_lookup(&mut slot, &payload, Stake(20), Stake(0));
+    insert_notar_for_lookup(&mut slot, &payload, Stake(20), Stake(0));
     let qualifying = [
         insert_notar_for_lookup(&mut slot, &payload, Stake(0), Stake(10)),
         insert_notar_for_lookup(&mut slot, &payload, Stake(0), Stake(5)),
@@ -340,12 +321,11 @@ fn test_combined_lookup_multiple_candidates_and_tied_stakes() {
     ];
     let below = insert_notar_for_lookup(&mut slot, &payload, Stake(0), Stake(4));
     // The largest candidate completes after verified skip stake increases.
-    slot.update_verified(slot.skip.vote_payload_to_sign, Stake(40));
-    assert!(
-        !slot
-            .notar_stake_state
-            .safe_to_notar_candidates
-            .contains(&(Stake(20), completed.block_id))
+    slot.skip.observed_stake = Stake(40);
+    slot.update_verified(slot.skip.vote_payload_to_sign, Stake(40), Stake(0));
+    assert_eq!(
+        slot.highest_safe_to_notar_candidate_stake(),
+        Some(Stake(10))
     );
     let mut skip_payload = payload;
     skip_payload.vote_message.vote = Vote::new_skip_vote(1);
@@ -365,11 +345,9 @@ fn test_combined_lookup_multiple_candidates_and_tied_stakes() {
         .chain([slot.skip.vote_payload_to_sign])
         .collect::<HashSet<_>>();
     assert_eq!(votes.keys().copied().collect::<HashSet<_>>(), expected);
-    assert!(
-        !slot
-            .notar_stake_state
-            .safe_to_notar_candidates
-            .contains(&(Stake(20), completed.block_id))
+    assert_eq!(
+        slot.highest_safe_to_notar_candidate_stake(),
+        Some(Stake(10))
     );
     assert_eq!(
         slot.notar_stake_state.pending_entries,
@@ -378,9 +356,9 @@ fn test_combined_lookup_multiple_candidates_and_tied_stakes() {
     for block in qualifying {
         let entry = &slot.notar[&block.block_id];
         assert!(entry.batch.is_empty());
-        assert!(entry.inflight_stake.0 > 0);
+        assert!(entry.observed_stake > entry.verified_stake);
     }
-    assert_eq!(slot.notar[&below.block_id].batch_stake, Stake(4));
+    assert_eq!(slot.notar[&below.block_id].observed_stake, Stake(4));
 
     // Repeating the lookup neither queues more work nor revisits drained batches.
     votes.clear();
@@ -421,10 +399,7 @@ fn test_combined_lookup_visits_do_not_scale_with_block_count() {
         }
         // One witness and one pending boundary are inspected per skip arrival,
         // regardless of the number of below-threshold notar blocks.
-        assert_eq!(
-            slot.notar_stake_state.safe_to_notar_candidates.len(),
-            blocks
-        );
+        assert_eq!(slot.notar_stake_state.stakes_observed.len(), blocks);
         assert_eq!(slot.notar_stake_state.pending_entries.len(), blocks);
         assert_eq!(
             votes.keys().copied().collect::<HashSet<_>>(),
@@ -456,17 +431,18 @@ fn test_combined_lookup_reorders_candidates_after_ban() {
     ctx.assert_pending_vote_index();
     let slot = ctx.pool.entries.get_mut(&1).unwrap();
     assert_eq!(
-        slot.notar_stake_state.safe_to_notar_candidates,
+        slot.notar_stake_state.stakes_observed,
         BTreeSet::from([(Stake(10), first.block_id), (Stake(20), second.block_id),])
     );
     assert_eq!(
         slot.notar_stake_state.pending_entries,
-        slot.notar_stake_state.safe_to_notar_candidates
+        slot.notar_stake_state.stakes_observed
     );
 
     // Isolate the combined lookup from safe-to-skip, which could also flush
     // these votes. Only the new largest block has the required 20% notar stake.
-    slot.update_verified(slot.skip.vote_payload_to_sign, Stake(40));
+    slot.skip.observed_stake = Stake(40);
+    slot.update_verified(slot.skip.vote_payload_to_sign, Stake(40), Stake(0));
     slot.check_safe_to_notar_after_skip_vote(&mut ctx.votes, &mut ctx.pool.pending_votes);
     ctx.assert_queued(&[Vote::new_notarization_vote(second)]);
     let slot = &ctx.pool.entries[&1];
@@ -474,7 +450,7 @@ fn test_combined_lookup_reorders_candidates_after_ban() {
         slot.notar_stake_state.pending_entries,
         BTreeSet::from([(Stake(10), first.block_id)])
     );
-    assert_eq!(slot.notar[&first.block_id].batch_stake, Stake(10));
+    assert_eq!(slot.notar[&first.block_id].observed_stake, Stake(10));
     assert!(slot.notar[&second.block_id].batch.is_empty());
     ctx.assert_notar_indexes();
 }
@@ -493,8 +469,9 @@ fn test_completed_notar_stays_pending_until_safe_to_skip() {
         10,
     );
     let block = insert_notar_for_lookup(&mut slot, &payload, Stake(40), Stake(10));
-    slot.update_verified(slot.skip.vote_payload_to_sign, Stake(20));
-    assert!(slot.notar_stake_state.safe_to_notar_candidates.is_empty());
+    slot.skip.observed_stake = Stake(20);
+    slot.update_verified(slot.skip.vote_payload_to_sign, Stake(20), Stake(0));
+    assert_eq!(slot.highest_safe_to_notar_candidate_stake(), None);
     let mut skip_payload = payload;
     skip_payload.vote_message.vote = Vote::new_skip_vote(1);
     skip_payload.stake = NonZeroStake::new(20).unwrap();
@@ -508,9 +485,9 @@ fn test_completed_notar_stays_pending_until_safe_to_skip() {
     let pending = BTreeSet::from([(Stake(50), block.block_id)]);
     slot.check_safe_to_notar_after_skip_vote(&mut votes, &mut pending_votes);
     assert_pending_vote_index([&slot], &pending_votes);
-    assert!(slot.notar_stake_state.safe_to_notar_candidates.is_empty());
+    assert_eq!(slot.highest_safe_to_notar_candidate_stake(), None);
     assert_eq!(slot.notar_stake_state.pending_entries, pending);
-    assert_eq!(slot.notar[&block.block_id].batch_stake, Stake(10));
+    assert_eq!(slot.notar[&block.block_id].batch[0].stake.get().get(), 10);
     assert!(votes.is_empty());
     for _ in 0..16 {
         slot.check_safe_to_notar_after_skip_vote(&mut votes, &mut pending_votes);
@@ -525,8 +502,8 @@ fn test_completed_notar_stays_pending_until_safe_to_skip() {
     assert_pending_vote_index([&slot], &pending_votes);
     assert!(slot.notar_stake_state.pending_entries.is_empty());
     assert!(slot.notar[&block.block_id].batch.is_empty());
-    assert_eq!(slot.notar[&block.block_id].inflight_stake.0, 10);
-    assert_eq!(slot.skip.inflight_stake.0, 20);
+    assert_eq!(slot.notar[&block.block_id].observed_stake, Stake(50));
+    assert_eq!(slot.skip.observed_stake, Stake(40));
     assert_eq!(
         votes.keys().copied().collect::<HashSet<_>>(),
         HashSet::from([
@@ -612,30 +589,24 @@ fn test_indexed_safe_to_notar_matches_scan() {
                                     let mut entry =
                                         VoteEntry::new(notar_key, Stake(my_stake), total_stake, 10);
                                     entry.verified_stake = Stake(verified);
-                                    entry.inflight_stake = Stake(inflight);
-                                    entry.batch_stake = Stake(pending);
+                                    entry.observed_stake = observed;
                                     if pending != 0 {
                                         entry.batch.push(payload.clone());
                                     }
                                     if !entry.batch.is_empty() {
                                         slot.notar_stake_state
                                             .pending_entries
-                                            .insert((entry.observed_stake(), block.block_id));
+                                            .insert((entry.observed_stake, block.block_id));
                                     }
                                     slot.skip.verified_stake = Stake(verified_skip);
-                                    slot.skip.batch_stake = Stake(pending_skip);
+                                    slot.skip.observed_stake =
+                                        Stake(verified_skip).add(Stake(pending_skip));
                                     if pending_skip != 0 {
                                         slot.skip.batch.push(payload.clone());
                                     }
-                                    if !safe_to_notar_is_combined_threshold_met(
-                                        entry.verified_stake,
-                                        slot.skip.verified_stake,
-                                        slot.total_stake,
-                                    ) {
-                                        slot.notar_stake_state
-                                            .safe_to_notar_candidates
-                                            .insert((entry.observed_stake(), block.block_id));
-                                    }
+                                    slot.notar_stake_state
+                                        .stakes_observed
+                                        .insert((entry.observed_stake, block.block_id));
                                     slot.notar.insert(block.block_id, entry);
                                     slot
                                 };
@@ -665,10 +636,10 @@ fn test_indexed_safe_to_notar_matches_scan() {
                                     scanned_votes.keys().collect::<HashSet<_>>()
                                 );
                                 assert_eq!(
-                                    indexed.notar[&block.block_id].batch_stake,
-                                    scanned.notar[&block.block_id].batch_stake
+                                    indexed.notar[&block.block_id].batch.len(),
+                                    scanned.notar[&block.block_id].batch.len()
                                 );
-                                assert_eq!(indexed.skip.batch_stake, scanned.skip.batch_stake);
+                                assert_eq!(indexed.skip.batch.len(), scanned.skip.batch.len());
                             }
                         }
                     }
@@ -696,16 +667,14 @@ fn test_empty_notar_batch_witnesses_skip_then_retires() {
     assert_eq!(ctx.verify(), 2);
 
     // Skip verification retires the witness immediately.
-    assert!(
-        ctx.pool.entries[&1]
-            .notar_stake_state
-            .safe_to_notar_candidates
-            .is_empty()
+    assert_eq!(
+        ctx.pool.entries[&1].highest_safe_to_notar_candidate_stake(),
+        None
     );
     ctx.add(skip, 6, true);
     ctx.assert_queued(&[]);
     let slot = &ctx.pool.entries[&1];
-    assert!(slot.notar_stake_state.safe_to_notar_candidates.is_empty());
+    assert_eq!(slot.highest_safe_to_notar_candidate_stake(), None);
     assert!(slot.notar_stake_state.pending_entries.is_empty());
 
     // New unverified notar votes and bans must not reactivate a completed block.
@@ -717,7 +686,7 @@ fn test_empty_notar_batch_witnesses_skip_then_retires() {
     ctx.pool.ban_pubkeys(&ban_sender, banned);
     ctx.assert_pending_vote_index();
     let slot = ctx.pool.entries.get_mut(&1).unwrap();
-    assert!(slot.notar_stake_state.safe_to_notar_candidates.is_empty());
+    assert_eq!(slot.highest_safe_to_notar_candidate_stake(), None);
     ctx.assert_notar_indexes();
 }
 
@@ -739,10 +708,7 @@ fn test_notar_stake_indexes_after_verification() {
             slot.notar_stake_state.stakes_observed,
             BTreeSet::from([(stake, block.block_id)]),
         );
-        assert_eq!(
-            slot.notar_stake_state.stakes_verified,
-            BTreeSet::from([(stake, block.block_id)]),
-        );
+        assert_eq!(slot.notar_stake_state.max_verified_stake, stake);
 
         ctx.add(vote, 4, true);
         let slot = &ctx.pool.entries[&1];
@@ -786,7 +752,7 @@ fn test_notar_stake_indexes_after_ban() {
         BTreeSet::from([(Stake(10), first.block_id), (Stake(20), second.block_id),]),
     );
     assert_eq!(slot.notar_stake_state.total_notar_stake_verified.0, 0);
-    assert!(slot.notar_stake_state.stakes_verified.is_empty());
+    assert_eq!(slot.notar_stake_state.max_verified_stake, Stake(0));
 }
 
 #[test]
@@ -834,16 +800,18 @@ fn test_batch_size_limit_for_all_vote_types() {
             ctx.add(vote, start + 15, true);
             ctx.assert_queued(&[vote]);
             assert!(ctx.entry(vote).batch.is_empty());
-            assert_eq!(ctx.entry(vote).batch_stake, Stake(0));
-            assert_eq!(ctx.entry(vote).inflight_stake.0, 160);
+            assert_eq!(ctx.entry(vote).observed_stake.0, (start + 16) as u64 * 10);
             assert_eq!(ctx.verify(), 16);
-            assert_eq!(ctx.entry(vote).inflight_stake.0, 0);
+            assert_eq!(
+                ctx.entry(vote).observed_stake,
+                ctx.entry(vote).verified_stake
+            );
             assert_eq!(ctx.entry(vote).verified_stake.0, (start + 16) as u64 * 10);
         }
         ctx.add(vote, 32, true);
         ctx.assert_queued(&[]);
         assert_eq!(ctx.entry(vote).batch.len(), 1);
-        assert_eq!(ctx.entry(vote).batch_stake, Stake(10));
+        assert_eq!(ctx.entry(vote).observed_stake, Stake(330));
     }
 }
 
@@ -853,25 +821,30 @@ fn test_batch_size_limit_appends_to_inflight_batch() {
     let vote = Vote::new_finalization_vote(slot);
     let mut ctx = TestContext::new_with_num_validators(false, slot, 100);
     for voter in 0..16 {
-        ctx.add(vote, voter, true);
+        ctx.add(vote, voter, voter != 15);
     }
     ctx.assert_queued(&[vote]);
-    assert_eq!(ctx.entry(vote).inflight_stake.0, 160);
+    assert_eq!(ctx.entry(vote).observed_stake.0, 160);
 
     // Leave the first batch queued while the next 16 votes accumulate.
     for voter in 16..31 {
         ctx.add(vote, voter, true);
         assert_eq!(ctx.entry(vote).batch.len(), voter - 15);
-        assert_eq!(ctx.entry(vote).inflight_stake.0, 160);
+        assert_eq!(ctx.entry(vote).observed_stake.0, (voter + 1) as u64 * 10);
     }
     ctx.add(vote, 31, true);
     ctx.assert_queued(&[vote]);
     assert!(ctx.entry(vote).batch.is_empty());
-    assert_eq!(ctx.entry(vote).batch_stake, Stake(0));
-    assert_eq!(ctx.entry(vote).inflight_stake.0, 320);
+    assert_eq!(ctx.entry(vote).observed_stake.0, 320);
+
+    // The failed vote in the queued batch must not consume the next pending vote.
+    ctx.add(vote, 32, true);
+    assert_eq!(ctx.entry(vote).observed_stake, Stake(330));
     assert_eq!(ctx.verify(), 32);
-    assert_eq!(ctx.entry(vote).verified_stake.0, 320);
-    assert_eq!(ctx.entry(vote).inflight_stake.0, 0);
+    assert_eq!(ctx.entry(vote).verified_stake, Stake(310));
+    assert_eq!(ctx.entry(vote).observed_stake, Stake(320));
+    assert_eq!(ctx.entry(vote).batch.len(), 1);
+    assert_eq!(ctx.entry(vote).batch[0].rank, ctx.ranks[32]);
 }
 
 #[test]
@@ -913,17 +886,20 @@ fn test_ban_index_targets_pending_votes_across_slots_and_vote_types() {
         let entry = ctx.entry(vote);
         assert_eq!(entry.batch.len(), 1);
         assert_eq!(entry.batch[0].sender_identity_pubkey, survivor);
-        assert_eq!(entry.batch_stake, Stake(10));
-        assert_eq!(entry.observed_stake().0, 10);
+        assert_eq!(entry.observed_stake.0, 10);
     }
     // Repeated bans should remove each payload and its stake exactly once.
     ctx.pool
         .ban_pubkeys(&ban_sender, HashSet::from([banned, also_banned, survivor]));
     ctx.assert_pending_vote_index();
     ctx.assert_notar_indexes();
+    assert_eq!(
+        ctx.pool.entries[&1].highest_safe_to_notar_candidate_stake(),
+        None
+    );
     for vote in votes {
         assert!(ctx.entry(vote).batch.is_empty());
-        assert_eq!(ctx.entry(vote).batch_stake, Stake(0));
+        assert_eq!(ctx.entry(vote).observed_stake, Stake(0));
     }
 }
 
@@ -977,7 +953,7 @@ fn test_update_banned_removes_pending_votes_and_account_pubkeys() {
     entry.ban_pubkeys(&HashSet::new());
     entry.ban_pubkeys(&HashSet::from([Pubkey::new_unique()]));
     assert_eq!(entry.batch.len(), 5);
-    assert_eq!(entry.batch_stake, Stake(50));
+    assert_eq!(entry.observed_stake, Stake(50));
 
     let banned = HashSet::from([identities[0], identities[2], identities[4], identities[2]]);
     entry.ban_pubkeys(&banned);
@@ -990,12 +966,11 @@ fn test_update_banned_removes_pending_votes_and_account_pubkeys() {
             .collect::<Vec<_>>(),
         vec![identities[1], identities[3]],
     );
-    assert_eq!(entry.batch_stake, Stake(20));
-    assert_eq!(entry.observed_stake().0, 20);
+    assert_eq!(entry.observed_stake.0, 20);
 
     entry.ban_pubkeys(&identities.into_iter().collect());
     assert!(entry.batch.is_empty());
-    assert_eq!(entry.batch_stake, Stake(0));
+    assert_eq!(entry.observed_stake, Stake(0));
 }
 
 #[test]
@@ -1143,11 +1118,10 @@ fn test_failed_verification_reduces_observed_stake_and_retries_threshold() {
         for voter in 0..6 {
             ctx.add(vote, voter, voter < valid_votes);
         }
-        assert_eq!(ctx.entry(vote).inflight_stake.0, 60);
+        assert_eq!(ctx.entry(vote).observed_stake.0, 60);
         assert_eq!(ctx.verify(), 6);
         assert_eq!(ctx.entry(vote).verified_stake.0, valid_votes as u64 * 10);
-        assert_eq!(ctx.entry(vote).inflight_stake.0, 0);
-        assert_eq!(ctx.entry(vote).observed_stake().0, valid_votes as u64 * 10);
+        assert_eq!(ctx.entry(vote).observed_stake.0, valid_votes as u64 * 10);
         for voter in 6..9 {
             ctx.add(vote, voter, true);
             if valid_votes == 3 && voter == 8 {
@@ -1169,18 +1143,21 @@ fn test_inflight_stake_counts_toward_larger_thresholds() {
     for voter in 0..4 {
         ctx.add(vote, voter, true);
     }
-    assert_eq!(ctx.entry(vote).inflight_stake.0, 40);
+    assert_eq!(ctx.entry(vote).observed_stake.0, 40);
     assert_eq!(ctx.entry(vote).verified_stake.0, 0);
     // Leave the event batch unverified. Later arrivals append to it and must
     // include its stake when checking the notar and fast-finalize thresholds.
     for voter in 4..8 {
         ctx.add(vote, voter, true);
-        assert_eq!(ctx.entry(vote).inflight_stake.0, (voter as u64 + 1) * 10);
-        assert_eq!(ctx.entry(vote).batch_stake, Stake(0));
+        assert_eq!(ctx.entry(vote).observed_stake.0, (voter as u64 + 1) * 10);
+        assert!(ctx.entry(vote).batch.is_empty());
     }
     ctx.assert_queued(&[vote]);
     assert_eq!(ctx.verify(), 8);
-    assert_eq!(ctx.entry(vote).inflight_stake.0, 0);
+    assert_eq!(
+        ctx.entry(vote).observed_stake,
+        ctx.entry(vote).verified_stake
+    );
     assert_eq!(ctx.entry(vote).verified_stake.0, 80);
 }
 
@@ -1199,8 +1176,8 @@ fn test_rewards_verification_counts_toward_combined_certificates() {
         ),
     ] {
         let mut ctx = TestContext::new(true, slot);
-        assert_eq!(ctx.my_stake.0, 10);
         ctx.add(reward_vote, 0, true);
+        assert_eq!(ctx.pool.entries[&slot].my_stake, Stake(10));
         ctx.assert_queued(&[reward_vote]);
         assert_eq!(ctx.verify(), 1);
         assert_eq!(ctx.entry(reward_vote).verified_stake.0, 10);
@@ -1234,7 +1211,7 @@ fn test_rewards_inflight_stake_counts_toward_combined_certificates() {
         let mut ctx = TestContext::new(true, slot);
         ctx.add(reward_vote, 0, true);
         assert_eq!(ctx.entry(reward_vote).verified_stake.0, 0);
-        assert_eq!(ctx.entry(reward_vote).inflight_stake.0, 10);
+        assert_eq!(ctx.entry(reward_vote).observed_stake, Stake(10));
         for voter in 1..4 {
             ctx.add(fallback, voter, true);
             ctx.assert_queued(&[reward_vote]);
@@ -1244,8 +1221,8 @@ fn test_rewards_inflight_stake_counts_toward_combined_certificates() {
         assert_eq!(ctx.verify(), 5);
         assert_eq!(ctx.entry(reward_vote).verified_stake.0, 10);
         assert_eq!(ctx.entry(fallback).verified_stake.0, 40);
-        assert_eq!(ctx.entry(reward_vote).inflight_stake.0, 0);
-        assert_eq!(ctx.entry(fallback).inflight_stake.0, 0);
+        assert_eq!(ctx.entry(reward_vote).observed_stake, Stake(10));
+        assert_eq!(ctx.entry(fallback).observed_stake, Stake(40));
     }
 }
 
@@ -1268,7 +1245,7 @@ fn test_failed_rewards_verification_does_not_count_toward_thresholds() {
         ctx.assert_queued(&[reward_vote]);
         assert_eq!(ctx.verify(), 1);
         assert_eq!(ctx.entry(reward_vote).verified_stake.0, 0);
-        assert_eq!(ctx.entry(reward_vote).inflight_stake.0, 0);
+        assert_eq!(ctx.entry(reward_vote).observed_stake, Stake(0));
         for voter in 1..5 {
             ctx.add(fallback, voter, true);
             ctx.assert_queued(&[]);

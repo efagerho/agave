@@ -1,17 +1,12 @@
 use {
     crate::{
-        bls_sigverifier::SigVerifierChannels,
-        errors::SigVerifyVoteError,
-        stats::{VoteSenderStats, VoteVerificationStats},
+        stats::VoteVerificationStats,
         unverified_votes_batch::{UnverifiedBatch, UnverifiedVotePayload},
         verified_batch::VerifiedBatch,
     },
-    agave_votor_messages::{stake::Stake, wire::VotePayloadToSign},
+    agave_votor_messages::{stake::NonZeroStake, wire::VotePayloadToSign},
     rayon::ThreadPool,
-    solana_ledger::leader_schedule_cache::LeaderScheduleCache,
     solana_pubkey::Pubkey,
-    solana_runtime::bank::Bank,
-    std::collections::HashSet,
 };
 
 pub(crate) struct Batch {
@@ -38,25 +33,11 @@ impl Batch {
         self.batch_state.verify(thread_pool)
     }
 
-    pub(super) fn process(
-        &mut self,
-        root_bank: &Bank,
-        leader_schedule: &LeaderScheduleCache,
-        my_pubkey: &Pubkey,
-        channels: &SigVerifierChannels,
-        sender_stats: &mut VoteSenderStats,
-    ) -> Result<(), SigVerifyVoteError> {
-        self.batch_state.process(
-            root_bank,
-            leader_schedule,
-            my_pubkey,
-            channels,
-            sender_stats,
-        )
-    }
-
-    pub(crate) fn verified_stake_and_pubkeys_to_ban(self) -> (Stake, HashSet<Pubkey>) {
-        self.batch_state.verified_stake_and_pubkeys_to_ban()
+    pub(super) fn into_verified(self) -> (Option<VerifiedBatch>, Vec<(Pubkey, NonZeroStake)>) {
+        match self.batch_state {
+            BatchState::Verified { batch, failures } => (batch, failures),
+            BatchState::Unverified(_) => unreachable!("batch must be verified before sending"),
+        }
     }
 }
 
@@ -66,11 +47,7 @@ enum BatchState {
     Unverified(UnverifiedBatch),
     Verified {
         batch: Option<VerifiedBatch>,
-        pubkeys_to_ban: HashSet<Pubkey>,
-    },
-    Processed {
-        verified_stake: Stake,
-        pubkeys_to_ban: HashSet<Pubkey>,
+        failures: Vec<(Pubkey, NonZeroStake)>,
     },
 }
 
@@ -80,14 +57,14 @@ impl BatchState {
         match self {
             Self::Unverified(unverified_batch) => {
                 let num_votes_to_sigverify = unverified_batch.len();
-                let (verified_batch, pubkeys_to_ban, stats) = unverified_batch.verify(thread_pool);
+                let (verified_batch, failures, stats) = unverified_batch.verify(thread_pool);
                 *self = Self::Verified {
                     batch: verified_batch,
-                    pubkeys_to_ban,
+                    failures,
                 };
                 (num_votes_to_sigverify, stats)
             }
-            Self::Verified { .. } | Self::Processed { .. } => unreachable!("Invalid state"),
+            Self::Verified { .. } => unreachable!("Invalid state"),
         }
     }
 
@@ -96,59 +73,7 @@ impl BatchState {
             Self::Unverified(unverified_batch) => {
                 unverified_batch.push(payloads);
             }
-            Self::Verified { .. } | Self::Processed { .. } => unreachable!("Invalid state"),
-        }
-    }
-
-    fn process(
-        &mut self,
-        root_bank: &Bank,
-        leader_schedule: &LeaderScheduleCache,
-        my_pubkey: &Pubkey,
-        channels: &SigVerifierChannels,
-        sender_stats: &mut VoteSenderStats,
-    ) -> Result<(), SigVerifyVoteError> {
-        match self {
-            Self::Verified {
-                batch,
-                pubkeys_to_ban,
-            } => {
-                let pubkeys = std::mem::take(pubkeys_to_ban);
-                match batch.take() {
-                    None => {
-                        *self = Self::Processed {
-                            verified_stake: Stake(0),
-                            pubkeys_to_ban: pubkeys,
-                        };
-                    }
-                    Some(batch) => {
-                        let verified_stake = batch.verified_stake();
-                        batch.process_and_send(
-                            root_bank,
-                            leader_schedule,
-                            my_pubkey,
-                            channels,
-                            sender_stats,
-                        )?;
-                        *self = Self::Processed {
-                            verified_stake: Stake::from(verified_stake),
-                            pubkeys_to_ban: pubkeys,
-                        };
-                    }
-                }
-                Ok(())
-            }
-            Self::Unverified(_) | Self::Processed { .. } => unreachable!("Invalid state"),
-        }
-    }
-
-    fn verified_stake_and_pubkeys_to_ban(self) -> (Stake, HashSet<Pubkey>) {
-        match self {
-            Self::Processed {
-                verified_stake,
-                pubkeys_to_ban,
-            } => (verified_stake, pubkeys_to_ban),
-            Self::Unverified(_) | Self::Verified { .. } => unreachable!("Invalid state"),
+            Self::Verified { .. } => unreachable!("Invalid state"),
         }
     }
 }

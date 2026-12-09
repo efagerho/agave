@@ -18,7 +18,6 @@ use {
     agave_votor_messages::{
         certificate::CertificateType,
         consensus_message::Block,
-        stake::Stake,
         unverified_vote_message::{
             DecodedWireConsensusMessage, UnverifiedCertificate, UnverifiedVoteMessage,
         },
@@ -254,6 +253,7 @@ impl SigVerifier {
             || {
                 verify_and_send_votes(
                     votes_buffer,
+                    &mut self.vote_pool,
                     &root_bank,
                     my_pubkey,
                     &self.leader_schedule,
@@ -273,10 +273,9 @@ impl SigVerifier {
             },
         );
 
-        let vote_stats = votes_result?;
+        let (vote_stats, vote_bans) = votes_result?;
         let (cert_stats, pubkeys_to_ban) = certs_result?;
-        self.vote_pool
-            .update_verified(&self.ban_sender, votes_buffer);
+        self.vote_pool.ban_pubkeys(&self.ban_sender, vote_bans);
         self.vote_pool.ban_pubkeys(&self.ban_sender, pubkeys_to_ban);
 
         self.stats.vote_stats.merge(vote_stats);
@@ -474,17 +473,12 @@ impl SigVerifier {
             stake: rank_map_entry.stake,
             rank: Rank(rank),
         };
-        let my_stake = rank_map
-            .get_ranked_entry_for_node(my_pubkey)
-            .map_or(Stake(0), |(_, entry)| Stake::from(entry.stake));
-
         match self.vote_pool.add_vote(
             my_pubkey,
             root_bank,
             &self.leader_schedule,
             &rank_map,
             votes,
-            my_stake,
             unverified_payload,
         ) {
             Ok(()) => Ok(()),

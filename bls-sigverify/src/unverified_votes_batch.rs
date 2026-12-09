@@ -1,5 +1,7 @@
 #[cfg(feature = "dev-context-only-utils")]
 use qualifier_attr::qualifiers;
+#[cfg(debug_assertions)]
+use std::collections::HashSet;
 use {
     crate::{
         sig_verified_messages::VoteAggregate, stats::VoteVerificationStats,
@@ -24,7 +26,6 @@ use {
     },
     solana_measure::{measure::Measure, measure_us},
     solana_pubkey::Pubkey,
-    std::collections::HashSet,
 };
 
 /// A batch of votes to verify.
@@ -60,7 +61,7 @@ impl UnverifiedBatch {
         thread_pool: &ThreadPool,
     ) -> (
         Option<VerifiedBatch>,
-        HashSet<Pubkey>,
+        Vec<(Pubkey, NonZeroStake)>,
         VoteVerificationStats,
     ) {
         let mut stats = VoteVerificationStats::default();
@@ -85,11 +86,15 @@ impl UnverifiedBatch {
                             vec![sender_vote_account_pubkey],
                             stake,
                         )),
-                        HashSet::new(),
+                        Vec::new(),
                         stats,
                     )
                 }
-                Err(_) => (None, HashSet::from([sender_identity_pubkey]), stats),
+                Err(_) => (
+                    None,
+                    vec![(sender_identity_pubkey, unverified_vote.stake)],
+                    stats,
+                ),
             };
         }
 
@@ -124,26 +129,25 @@ impl UnverifiedBatch {
                         sender_vote_account_pubkeys,
                         stake,
                     )),
-                    HashSet::new(),
+                    Vec::new(),
                     stats,
                 )
             }
             Err(hashed_msg) => {
                 // Fallback to individual verification
                 stats.optimistic_verification_failed += 1;
-                let ((verified_batch, pubkeys_to_ban), time_us) =
-                    measure_us!(verify_individual_votes(
-                        Vote::from(self.vote_payload_to_sign),
-                        self.max_validators,
-                        &self.batch,
-                        &hashed_msg,
-                        thread_pool
-                    ));
+                let ((verified_batch, failures), time_us) = measure_us!(verify_individual_votes(
+                    Vote::from(self.vote_payload_to_sign),
+                    self.max_validators,
+                    &self.batch,
+                    &hashed_msg,
+                    thread_pool
+                ));
                 if let Some(b) = &verified_batch {
                     stats.num_individual_verified += b.len();
                 }
                 stats.fn_verify_individual_votes_stats.add_sample(time_us);
-                (verified_batch, pubkeys_to_ban, stats)
+                (verified_batch, failures, stats)
             }
         }
     }
@@ -245,7 +249,7 @@ fn aggregate_pubkeys_by_payload(
 ///
 /// Returns:
 /// - Some(VerifiedBatch) if at least one vote successfully verified, else None.
-/// - `HashSet<Pubkey>`: pubkeys that should be banned because they failed verification.
+/// - `Vec<(Pubkey, NonZeroStake)>`: sender identities and stake for votes that failed verification.
 #[cfg_attr(feature = "dev-context-only-utils", qualifiers(pub))]
 fn verify_individual_votes(
     vote: Vote,
@@ -253,19 +257,19 @@ fn verify_individual_votes(
     unverified_votes: &[UnverifiedVotePayload],
     hashed_msg: &HashedMessage,
     thread_pool: &ThreadPool,
-) -> (Option<VerifiedBatch>, HashSet<Pubkey>) {
+) -> (Option<VerifiedBatch>, Vec<(Pubkey, NonZeroStake)>) {
     let prepared_msg = PreparedHashedMessage::from_hashed_message(hashed_msg);
-    let (aggregates, sender_vote_account_pubkeys, verified_stake, pubkeys_to_ban) = thread_pool
-        .install(|| {
+    let (aggregates, sender_vote_account_pubkeys, verified_stake, failures) =
+        thread_pool.install(|| {
             unverified_votes
                 .into_par_iter()
                 .fold(
-                    || (vec![], vec![], Stake(0), HashSet::new()),
+                    || (vec![], vec![], Stake(0), Vec::new()),
                     |(
                         mut verified,
                         mut sender_vote_account_pubkeys,
                         mut verified_stake,
-                        mut pubkeys_to_ban,
+                        mut failures,
                     ),
                      unverified_vote| {
                         let sender_identity_pubkey = unverified_vote.sender_identity_pubkey;
@@ -277,27 +281,24 @@ fn verify_individual_votes(
                                 sender_vote_account_pubkeys.push(sender_vote_account_pubkey);
                             }
                             Err(_) => {
-                                pubkeys_to_ban.insert(sender_identity_pubkey);
+                                failures.push((sender_identity_pubkey, unverified_vote.stake));
                             }
                         }
                         (
                             verified,
                             sender_vote_account_pubkeys,
                             verified_stake,
-                            pubkeys_to_ban,
+                            failures,
                         )
                     },
                 )
                 .reduce(
-                    || (vec![], vec![], Stake(0), HashSet::new()),
+                    || (vec![], vec![], Stake(0), Vec::new()),
                     |mut left, mut right| {
                         left.0.append(&mut right.0);
                         left.1.append(&mut right.1);
                         left.2.increment(right.2);
-                        if left.3.capacity() < right.3.capacity() {
-                            std::mem::swap(&mut left.3, &mut right.3);
-                        }
-                        left.3.extend(right.3);
+                        left.3.append(&mut right.3);
                         left
                     },
                 )
@@ -312,7 +313,7 @@ fn verify_individual_votes(
                     .expect("should not be 0 if some aggregates are present"),
             )
         }),
-        pubkeys_to_ban,
+        failures,
     )
 }
 

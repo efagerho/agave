@@ -80,43 +80,29 @@ impl VotePool {
         leader_schedule: &LeaderScheduleCache,
         rank_map: &BLSPubkeyToRankMap,
         votes: &mut HashMap<VotePayloadToSign, Batch>,
-        my_stake: Stake,
         unverified_payload: UnverifiedVotePayload,
     ) -> Result<(), VotePoolError> {
-        let vote_msg = &unverified_payload.vote_message;
-        let vote = &vote_msg.vote;
-        match self.entries.entry(vote.slot()) {
-            Entry::Occupied(mut e) => e.get_mut().add_vote(
-                my_pubkey,
-                root_bank,
-                leader_schedule,
-                votes,
-                &mut self.pending_votes,
-                unverified_payload,
-            ),
-            Entry::Vacant(e) => {
-                let total_stake = rank_map.total_stake();
-                let mut slot_entry = SlotEntry::new(
-                    vote.slot(),
-                    vote_msg.shred_version,
-                    my_stake,
-                    total_stake,
-                    rank_map.len(),
-                );
-                let res = slot_entry.add_vote(
-                    my_pubkey,
-                    root_bank,
-                    leader_schedule,
-                    votes,
-                    &mut self.pending_votes,
-                    unverified_payload,
-                );
-                if res.is_ok() {
-                    e.insert(slot_entry);
-                }
-                res
-            }
-        }
+        let vote = &unverified_payload.vote_message;
+        let slot_entry = self.entries.entry(vote.vote.slot()).or_insert_with(|| {
+            let my_stake = rank_map
+                .get_ranked_entry_for_node(my_pubkey)
+                .map_or(Stake(0), |(_, entry)| Stake::from(entry.stake));
+            SlotEntry::new(
+                vote.vote.slot(),
+                vote.shred_version,
+                my_stake,
+                rank_map.total_stake(),
+                rank_map.len(),
+            )
+        });
+        slot_entry.add_vote(
+            my_pubkey,
+            root_bank,
+            leader_schedule,
+            votes,
+            &mut self.pending_votes,
+            unverified_payload,
+        )
     }
 
     pub(crate) fn ban_pubkeys(&mut self, ban_sender: &BanSender, pubkeys_to_ban: HashSet<Pubkey>) {
@@ -141,19 +127,13 @@ impl VotePool {
 
     pub(crate) fn update_verified(
         &mut self,
-        ban_sender: &BanSender,
-        votes: &mut HashMap<VotePayloadToSign, Batch>,
+        vote: VotePayloadToSign,
+        verified: Stake,
+        rejected: Stake,
     ) {
-        let mut total_pubkeys_to_ban = HashSet::new();
-        for (vote_payload_to_sign, batch) in votes.drain() {
-            let Some(entry) = self.entries.get_mut(&vote_payload_to_sign.slot()) else {
-                continue;
-            };
-            let (verified_stake, pubkeys_to_ban) = batch.verified_stake_and_pubkeys_to_ban();
-            entry.update_verified(vote_payload_to_sign, verified_stake);
-            total_pubkeys_to_ban.extend(pubkeys_to_ban);
+        if let Some(slot) = self.entries.get_mut(&vote.slot()) {
+            slot.update_verified(vote, verified, rejected);
         }
-        self.ban_pubkeys(ban_sender, total_pubkeys_to_ban);
     }
 
     pub(crate) fn prune(&mut self, root_slot: Slot) {
@@ -240,7 +220,7 @@ impl SlotEntry {
             notar_votes: HashSet::new(),
             notar_fallback: HashMap::new(),
             notar_fallback_votes: HashMap::new(),
-            notar_stake_state: NotarStakeState::new(total_stake),
+            notar_stake_state: NotarStakeState::default(),
         }
     }
 
@@ -348,7 +328,7 @@ impl SlotEntry {
                 if let Some(notar_entry) = notar_entry {
                     self.notar_stake_state.add_unverified_nf_vote(
                         block.block_id,
-                        notar_entry.observed_stake(),
+                        notar_entry.observed_stake,
                         notar_entry.batch.is_empty(),
                     );
                 }
@@ -414,7 +394,7 @@ impl SlotEntry {
                     )
                 });
 
-                let prev_observed_notar_stake = notar_entry.observed_stake();
+                let prev_observed_notar_stake = notar_entry.observed_stake;
                 let additional_stake = unverified_payload.stake;
 
                 notar_entry.add_unverified_vote(unverified_payload, votes, pending_votes);
@@ -450,25 +430,26 @@ impl SlotEntry {
         Ok(())
     }
 
-    fn update_verified(&mut self, vote_payload_to_sign: VotePayloadToSign, verified_stake: Stake) {
+    fn update_verified(
+        &mut self,
+        vote_payload_to_sign: VotePayloadToSign,
+        verified_stake: Stake,
+        rejected: Stake,
+    ) {
         match vote_payload_to_sign {
             VotePayloadToSign::Notar {
                 block,
                 shred_version: _,
             } => {
                 if let Some(notar_entry) = self.notar.get_mut(&block.block_id) {
-                    let prev_verified_stake = notar_entry.verified_stake;
-                    let prev_observed_stake = notar_entry.observed_stake();
-                    notar_entry.update_verified(verified_stake);
-                    let observed_stake = notar_entry.observed_stake();
-                    let stake_not_verified = prev_observed_stake.sub(observed_stake);
+                    let prev_observed_stake = notar_entry.observed_stake;
+                    notar_entry.update_verified(verified_stake, rejected);
                     self.notar_stake_state.notar_stake_verified(
                         block.block_id,
                         prev_observed_stake,
-                        prev_verified_stake,
+                        notar_entry.verified_stake,
                         verified_stake,
-                        stake_not_verified,
-                        self.skip.verified_stake,
+                        rejected,
                     );
                 }
             }
@@ -477,19 +458,15 @@ impl SlotEntry {
                 shred_version: _,
             } => {
                 if let Some(entry) = self.notar_fallback.get_mut(&block.block_id) {
-                    entry.update_verified(verified_stake);
+                    entry.update_verified(verified_stake, rejected);
                 }
             }
-            VotePayloadToSign::Skip { .. } => {
-                self.skip.update_verified(verified_stake);
-                self.notar_stake_state
-                    .skip_stake_verified(self.skip.verified_stake, &self.notar);
-            }
+            VotePayloadToSign::Skip { .. } => self.skip.update_verified(verified_stake, rejected),
             VotePayloadToSign::SkipFallback { .. } => {
-                self.skip_fallback.update_verified(verified_stake);
+                self.skip_fallback.update_verified(verified_stake, rejected);
             }
             VotePayloadToSign::Finalize { .. } => {
-                self.finalize.update_verified(verified_stake);
+                self.finalize.update_verified(verified_stake, rejected);
             }
             VotePayloadToSign::Genesis { .. } => {
                 unreachable!()
@@ -508,7 +485,7 @@ impl SlotEntry {
         let entry = match vote {
             VotePayloadToSign::Notar { block, .. } => {
                 if let Some(notar_entry) = self.notar.get_mut(&block.block_id) {
-                    let prev_observed_stake = notar_entry.observed_stake();
+                    let prev_observed_stake = notar_entry.observed_stake;
                     let stake_removed = notar_entry.ban_pubkeys(pubkeys_to_ban);
                     self.notar_stake_state.validator_banned(
                         block.block_id,
@@ -553,8 +530,8 @@ impl SlotEntry {
                 handle_notar_state(votes, pending_votes, notar_entry);
                 let observed_stake = total_stake.fraction(
                     notar_entry
-                        .observed_stake()
-                        .add(nf_entry.observed_stake())
+                        .observed_stake
+                        .add(nf_entry.observed_stake)
                         .add(my_stake),
                 );
                 let verified_stake = notar_entry.verified_stake.add(nf_entry.verified_stake);
@@ -581,13 +558,30 @@ impl SlotEntry {
         let verified = self.total_stake.fraction(verified);
         let observed = self.total_stake.fraction(
             self.my_stake
-                .add(self.skip.observed_stake())
-                .add(self.skip_fallback.observed_stake()),
+                .add(self.skip.observed_stake)
+                .add(self.skip_fallback.observed_stake),
         );
         if verified < SKIP_CERT_THRESHOLD && observed >= SKIP_CERT_THRESHOLD {
             self.skip.do_add_to_votes(votes, pending_votes);
             self.skip_fallback.do_add_to_votes(votes, pending_votes);
         }
+    }
+
+    fn highest_safe_to_notar_candidate_stake(&self) -> Option<Stake> {
+        // Each completed block has at least 20% verified notar stake, so at most five
+        // completed blocks can precede the first eligible block.
+        self.notar_stake_state
+            .stakes_observed
+            .iter()
+            .rev()
+            .find_map(|&(stake, block_id)| {
+                let complete = safe_to_notar_is_combined_threshold_met(
+                    self.notar[&block_id].verified_stake,
+                    self.skip.verified_stake,
+                    self.total_stake,
+                );
+                (!complete).then_some(stake)
+            })
     }
 
     /// Checks if safe-to-notar condition is met after receiving a skip vote.
@@ -603,14 +597,12 @@ impl SlotEntry {
             .sub(self.my_stake)
             .max(
                 percent(self.total_stake, SAFE_TO_NOTAR_COMBINED_PERCENT)
-                    .sub(self.skip.observed_stake())
+                    .sub(self.skip.observed_stake)
                     .sub(self.my_stake),
             );
 
         // Checks if skip votes should be verified.
-        if let Some(notar_stake) = self
-            .notar_stake_state
-            .highest_safe_to_notar_candidate_stake()
+        if let Some(notar_stake) = self.highest_safe_to_notar_candidate_stake()
             && notar_stake >= min_notar_stake
         {
             self.skip.do_add_to_votes(votes, pending_votes);
@@ -658,15 +650,15 @@ impl SlotEntry {
         // Checks the notar + skip threshold.  Handles cases where notar votes arrive after skip.
         let current_combined = total_stake.fraction(
             notar_entry
-                .observed_stake()
-                .add(skip_entry.observed_stake())
+                .observed_stake
+                .add(skip_entry.observed_stake)
                 .add(my_stake),
         );
         let verified_combined = notar_entry.verified_stake.add(skip_entry.verified_stake);
         let verified_combined = total_stake.fraction(verified_combined);
 
         let verified_notar = total_stake.fraction(notar_entry.verified_stake);
-        let current_notar = total_stake.fraction(notar_entry.observed_stake().add(my_stake));
+        let current_notar = total_stake.fraction(notar_entry.observed_stake.add(my_stake));
 
         if (verified_combined < SAFE_TO_NOTAR_COMBINED_NOTAR_AND_SKIP
             || verified_notar < SAFE_TO_NOTAR_COMBINED_NOTAR_ONLY)
@@ -683,10 +675,6 @@ impl SlotEntry {
         votes: &mut HashMap<VotePayloadToSign, Batch>,
         pending_votes: &mut PendingVoteIndex,
     ) {
-        let verified_max_notar = self
-            .notar_stake_state
-            .highest_verified_stake()
-            .unwrap_or(Stake(0));
         let current_max_notar = self
             .notar_stake_state
             .highest_observed_stake()
@@ -695,10 +683,10 @@ impl SlotEntry {
             .skip
             .verified_stake
             .add(self.notar_stake_state.total_notar_stake_verified)
-            .sub(verified_max_notar);
+            .sub(self.notar_stake_state.max_verified_stake);
         let current = self
             .skip
-            .observed_stake()
+            .observed_stake
             .add(self.my_stake)
             .add(self.notar_stake_state.total_notar_stake_observed)
             .sub(current_max_notar.max(self.my_stake));
@@ -726,14 +714,12 @@ struct VoteEntry {
     my_stake: Stake,
     /// Stake that has already been verified.
     verified_stake: Stake,
-    /// Stake that is in in the process of being verified.
-    inflight_stake: Stake,
+    /// Stake admitted so far, excluding failed verification and pending votes evicted on ban.
+    observed_stake: Stake,
     /// validatores included in the current batch.
     ranks: HashSet<Rank>,
     /// the current batch of votes waiting to be verified
     batch: Vec<UnverifiedVotePayload>,
-    /// stake of the current batch.
-    batch_stake: Stake,
 }
 
 impl VoteEntry {
@@ -749,10 +735,9 @@ impl VoteEntry {
             vote_payload_to_sign,
             my_stake,
             verified_stake: Stake(0),
-            inflight_stake: Stake(0),
+            observed_stake: Stake(0),
             ranks: HashSet::new(),
             batch: Vec::new(),
-            batch_stake: Stake(0),
         }
     }
 
@@ -767,7 +752,7 @@ impl VoteEntry {
             unverified_payload.sender_identity_pubkey,
             self.vote_payload_to_sign,
         );
-        self.batch_stake
+        self.observed_stake
             .increment(Stake::from(unverified_payload.stake));
         self.batch.push(unverified_payload);
         if self.batch.len() >= BATCH_THRESHOLD {
@@ -787,7 +772,7 @@ impl VoteEntry {
         let verified = self.total_stake.fraction(self.verified_stake);
         let observed = self
             .total_stake
-            .fraction(self.observed_stake().add(self.my_stake));
+            .fraction(self.observed_stake.add(self.my_stake));
         if verified >= threshold || observed < threshold {
             return;
         }
@@ -802,8 +787,6 @@ impl VoteEntry {
         if self.batch.is_empty() {
             return;
         }
-        self.inflight_stake.increment(self.batch_stake);
-        self.batch_stake = Stake(0);
         for payload in &self.batch {
             pending_votes.remove(&payload.sender_identity_pubkey, &self.vote_payload_to_sign);
         }
@@ -819,8 +802,8 @@ impl VoteEntry {
         }
     }
 
-    fn update_verified(&mut self, verified: Stake) {
-        self.inflight_stake = Stake(0);
+    fn update_verified(&mut self, verified: Stake, rejected: Stake) {
+        self.observed_stake.decrement(rejected);
         self.verified_stake.increment(verified);
     }
 
@@ -828,7 +811,7 @@ impl VoteEntry {
         let mut stake_removed = Stake(0);
         self.batch.retain(|payload| {
             if pubkeys_to_ban.contains(&payload.sender_identity_pubkey) {
-                self.batch_stake.decrement(Stake::from(payload.stake));
+                self.observed_stake.decrement(Stake::from(payload.stake));
                 stake_removed.increment(Stake::from(payload.stake));
                 false
             } else {
@@ -837,82 +820,36 @@ impl VoteEntry {
         });
         stake_removed
     }
-
-    fn observed_stake(&self) -> Stake {
-        self.verified_stake
-            .add(self.inflight_stake)
-            .add(self.batch_stake)
-    }
 }
 
+#[derive(Default)]
 struct NotarStakeState {
-    total_stake: NonZeroStake,
     total_notar_stake_verified: Stake,
     total_notar_stake_observed: Stake,
-    /// Blocks sorted by how much stake for them has been verified.
-    stakes_verified: BTreeSet<(Stake, BlockId)>,
+    /// Verified stake can only increase until the slot is pruned.
+    max_verified_stake: Stake,
     /// Blocks sorted by how much stake for them has been observed.
     stakes_observed: BTreeSet<(Stake, BlockId)>,
     /// Blocks that have at least one `Vote` waiting to be verified sorted by their observed stake.
     pending_entries: BTreeSet<(Stake, BlockId)>,
-    /// Blocks that have not skip + notar threshold of safe-to-notar, sorted by observed stake.
-    /// Can also contain candidates that do not have any `Vote`s waiting to be verified.
-    safe_to_notar_candidates: BTreeSet<(Stake, BlockId)>,
 }
 
 impl NotarStakeState {
-    fn new(total_stake: NonZeroStake) -> Self {
-        Self {
-            total_stake,
-            total_notar_stake_verified: Stake(0),
-            total_notar_stake_observed: Stake(0),
-            stakes_verified: BTreeSet::new(),
-            stakes_observed: BTreeSet::new(),
-            pending_entries: BTreeSet::new(),
-            safe_to_notar_candidates: BTreeSet::new(),
-        }
-    }
-
-    /// Some skip stake was verified. Retire completed combined notar candidates.
-    fn skip_stake_verified(
-        &mut self,
-        cur_verified_skip_stake: Stake,
-        notar_entries: &HashMap<BlockId, VoteEntry>,
-    ) {
-        // Only blocks with at least 20% verified notar stake can complete,
-        // so at most five blocks need to be checked.
-        for &(notar_stake, block_id) in self.stakes_verified.iter().rev() {
-            if !safe_to_notar_is_combined_threshold_met(
-                notar_stake,
-                cur_verified_skip_stake,
-                self.total_stake,
-            ) {
-                break;
-            }
-            self.safe_to_notar_candidates
-                .remove(&(notar_entries[&block_id].observed_stake(), block_id));
-        }
-    }
-
     /// Some notar stake was verified.
     fn notar_stake_verified(
         &mut self,
         block_id: BlockId,
         prev_observed_notar_stake: Stake,
-        prev_verified_notar_stake: Stake,
+        cur_verified_stake: Stake,
         additional_notar_stake_verified: Stake,
         notar_stake_not_verified: Stake,
-        cur_verified_skip_stake: Stake,
     ) {
-        let cur_verified_stake = prev_verified_notar_stake.add(additional_notar_stake_verified);
         let cur_observed_stake = prev_observed_notar_stake.sub(notar_stake_not_verified);
         self.total_notar_stake_verified
             .increment(additional_notar_stake_verified);
         self.total_notar_stake_observed
             .decrement(notar_stake_not_verified);
-        self.stakes_verified
-            .remove(&(prev_verified_notar_stake, block_id));
-        self.stakes_verified.insert((cur_verified_stake, block_id));
+        self.max_verified_stake = self.max_verified_stake.max(cur_verified_stake);
         if notar_stake_not_verified.0 != 0 {
             self.stakes_observed
                 .remove(&(prev_observed_notar_stake, block_id));
@@ -923,16 +860,6 @@ impl NotarStakeState {
             {
                 self.pending_entries.insert((cur_observed_stake, block_id));
             }
-        }
-        self.safe_to_notar_candidates
-            .remove(&(prev_observed_notar_stake, block_id));
-        if !safe_to_notar_is_combined_threshold_met(
-            cur_verified_stake,
-            cur_verified_skip_stake,
-            self.total_stake,
-        ) {
-            self.safe_to_notar_candidates
-                .insert((cur_observed_stake, block_id));
         }
     }
 
@@ -971,14 +898,6 @@ impl NotarStakeState {
             self.pending_entries
                 .insert((cur_observed_notar_stake, block_id));
         }
-        let was_candidate = self
-            .safe_to_notar_candidates
-            .remove(&(prev_observed_notar_stake, block_id));
-        // if prev observed stake was 0, then adding a new candidate else updating an existing candidate.
-        if was_candidate || prev_observed_notar_stake.0 == 0 {
-            self.safe_to_notar_candidates
-                .insert((cur_observed_notar_stake, block_id));
-        }
     }
 
     fn validator_banned(
@@ -995,34 +914,19 @@ impl NotarStakeState {
         self.total_notar_stake_observed.decrement(stake_banned);
         self.stakes_observed
             .remove(&(prev_observed_stake, block_id));
-        self.stakes_observed
-            .insert((prev_observed_stake.sub(stake_banned), block_id));
+        // A ban that removes all observed stake also removes this block as a witness.
+        if cur_observed_stake.0 != 0 {
+            self.stakes_observed.insert((cur_observed_stake, block_id));
+        }
         self.pending_entries
             .remove(&(prev_observed_stake, block_id));
         if !entry_batch_is_empty {
-            self.pending_entries
-                .insert((prev_observed_stake.sub(stake_banned), block_id));
+            self.pending_entries.insert((cur_observed_stake, block_id));
         }
-        let was_candidate = self
-            .safe_to_notar_candidates
-            .remove(&(prev_observed_stake, block_id));
-        // only reinsert if was already a candidate and the stake didn't go to 0.
-        if was_candidate && cur_observed_stake.0 != 0 {
-            self.safe_to_notar_candidates
-                .insert((cur_observed_stake, block_id));
-        }
-    }
-
-    fn highest_verified_stake(&self) -> Option<Stake> {
-        self.stakes_verified.last().map(|(s, _)| *s)
     }
 
     fn highest_observed_stake(&self) -> Option<Stake> {
         self.stakes_observed.last().map(|(s, _)| *s)
-    }
-
-    fn highest_safe_to_notar_candidate_stake(&self) -> Option<Stake> {
-        self.safe_to_notar_candidates.last().map(|(s, _)| *s)
     }
 }
 
